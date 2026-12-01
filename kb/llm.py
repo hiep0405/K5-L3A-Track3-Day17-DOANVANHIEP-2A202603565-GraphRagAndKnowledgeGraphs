@@ -117,7 +117,7 @@ def _load_cache() -> dict[str, dict]:
     if _cache is None:
         _cache = {}
         if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
+            for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
                 try:
                     row = json.loads(line)
                     _cache[row["key"]] = row
@@ -171,11 +171,21 @@ def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str
 def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
     from openai import OpenAI
 
-    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
+    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None,
+                    max_retries=int(os.getenv("OPENAI_MAX_RETRIES", "2")))
+    # Provider-specific knobs, e.g. Groq reasoning models:
+    #   OPENAI_EXTRA_BODY={"reasoning_effort": "low", "include_reasoning": false}
+    # Reasoning tokens count against max_completion_tokens, so OPENAI_MIN_MAX_TOKENS raises small
+    # caps (the judges ask for 200-300). The cache key keeps the caller's value, as for Anthropic.
+    extra = json.loads(os.getenv("OPENAI_EXTRA_BODY") or "{}")
+    cap = max(max_tokens, int(os.getenv("OPENAI_MIN_MAX_TOKENS", "0")))
+    # Newer OpenAI models take max_completion_tokens; some compatible servers (Ollama) ignore it
+    # and only honour max_tokens, so a looping small model would generate until the context is full.
+    cap_param = os.getenv("OPENAI_MAX_TOKENS_PARAM", "max_completion_tokens")
     resp = client.chat.completions.create(
-        # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+        model=model, **{cap_param: cap},
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        extra_body=extra or None)
     u = resp.usage
     return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
 
@@ -208,7 +218,7 @@ def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[s
             input=full, capture_output=True, text=True, timeout=600, cwd=tempfile.gettempdir())
         if out.returncode != 0:
             raise RuntimeError(f"codex exec failed (exit {out.returncode}): {(out.stderr or out.stdout).strip()[-400:]}")
-        text = open(last.name).read().strip()
+        text = open(last.name, encoding="utf-8").read().strip()
     return text, approx_tokens(full), approx_tokens(text)
 
 
@@ -269,7 +279,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 
